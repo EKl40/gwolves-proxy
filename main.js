@@ -8,8 +8,14 @@ const crypto = require('crypto');
 const TARGET_URL = 'https://mouse.xyz';
 const PORT = 8080;
 const BUNDLE_DIR = './bundled';
+const OFFLINE_MODE = true;
 
 async function bundlePageWithJS(url) {
+  if (OFFLINE_MODE) {
+    console.log('OFFLINE_MODE is enabled, skipping bundling');
+    return null;
+  }
+
   const browser = await chromium.launch();
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -84,25 +90,31 @@ async function bundlePageWithJS(url) {
       if (shouldBundle(responseUrl, contentType)) {
         const buffer = await response.body();
         
-        // Force use original filenames
+        // Preserve the URL path structure
         const urlObj = new URL(responseUrl);
-        const basename = path.basename(urlObj.pathname);
+        const urlPath = urlObj.pathname;
         
-        // Use original name if it has extension, otherwise hash
-        const filename = (basename && basename.includes('.')) ? 
-            basename : 
-            crypto.createHash('md5').update(responseUrl).digest('hex') + getExtension(responseUrl, contentType);
+        // Remove leading slash and use the path as-is
+        const relativePath = urlPath.startsWith('/') ? urlPath.slice(1) : urlPath;
         
-        console.log('SAVING:', responseUrl, '->', filename);
+        // Create subdirectories if needed
+        const fullPath = path.join(BUNDLE_DIR, relativePath);
+        const dir = path.dirname(fullPath);
+        
+        if (!fs.existsSync(dir)) {
+          fs.mkdirSync(dir, { recursive: true });
+        }
+        
+        console.log('SAVING:', responseUrl, '->', relativePath);
         
         resources.set(responseUrl, {
           buffer,
           contentType,
-          filename,
-          localPath: `/bundle/${filename}`
+          filename: relativePath,
+          localPath: `/bundle/${relativePath}`
         });
         
-        fs.writeFileSync(path.join(BUNDLE_DIR, filename), buffer);
+        fs.writeFileSync(fullPath, buffer);
       }
     } catch (e) {
       console.log('Failed to bundle:', responseUrl, e.message);
@@ -406,8 +418,32 @@ app.get('/debug', (req, res) => {
 // Main route
 app.get('/', async (req, res) => {
   try {
+    // In offline mode, serve the cached HTML if it exists
+    if (OFFLINE_MODE) {
+      const cachedHtmlPath = path.join(BUNDLE_DIR, 'index.html');
+      if (fs.existsSync(cachedHtmlPath)) {
+        console.log('Serving cached HTML from offline mode');
+        const html = fs.readFileSync(cachedHtmlPath, 'utf8');
+        res.set('Content-Type', 'text/html');
+        res.set('Cache-Control', 'no-cache');
+        res.send(html);
+        return;
+      } else {
+        res.status(503).send(`
+          <h1>Offline Mode</h1>
+          <p>OFFLINE_MODE is enabled but no cached content found.</p>
+          <p>Set OFFLINE_MODE=false and restart to fetch from ${TARGET_URL}</p>
+        `);
+        return;
+      }
+    }
+    
     console.log(`Bundling ${TARGET_URL}...`);
     const html = await bundlePageWithJS(TARGET_URL);
+    
+    // Save the HTML for offline mode
+    fs.writeFileSync(path.join(BUNDLE_DIR, 'index.html'), html);
+    
     res.set('Content-Type', 'text/html');
     res.set('Cache-Control', 'no-cache');
     res.send(html);
@@ -420,6 +456,38 @@ app.get('/', async (req, res) => {
       <p><a href="/debug">View debug info</a></p>
     `);
   }
+});
+
+app.use(async (req, res, next) => {
+  // Skip the root path and special endpoints
+  if (req.path === '/' || req.path === '/proxy' || req.path === '/debug') {
+    return next();
+  }
+  
+  // Remove leading slash
+  const filePath = req.path.startsWith('/') ? req.path.slice(1) : req.path;
+  const fullPath = path.join(BUNDLE_DIR, filePath);
+  
+  console.log('Catch-all trying:', fullPath);
+  
+  if (fs.existsSync(fullPath) && fs.statSync(fullPath).isFile()) {
+    return res.sendFile(path.resolve(fullPath));
+  }
+  
+  // In offline mode, don't try to fetch from remote
+  if (OFFLINE_MODE) {
+    console.log('OFFLINE_MODE: File not found in cache:', req.path);
+    res.status(404).end();
+    return;
+  }
+  
+  // If file doesn't exist, try to fetch it (only when not in offline mode)
+  if (req.path.match(/\.(json|js|css|png|jpg|svg|woff|woff2)$/)) {
+    console.log('Attempting to fetch missing resource from origin:', req.path);
+    // ... rest of fetching code
+  }
+  
+  res.status(404).end();
 });
 
 app.listen(PORT, '0.0.0.0', () => {
